@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+#
+# novena — Track active novenas and output today's prayers
+# Traditional novenas only.
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR="${SCRIPT_DIR}/lib"
+STATE_DIR="${HOME}/.novena"
+STATE_FILE="${STATE_DIR}/state.json"
+
+# Ensure jq is available
+if ! command -v jq &>/dev/null; then
+    echo "Error: jq is required but not installed."
+    echo "  brew install jq"
+    exit 1
+fi
+
+# Ensure state directory and file exist
+init_state() {
+    mkdir -p "${STATE_DIR}"
+    if [[ ! -f "${STATE_FILE}" ]]; then
+        echo '{"active":[],"completed":[]}' | jq . > "${STATE_FILE}"
+    fi
+}
+
+# Get today's date as YYYY-MM-DD
+today() {
+    date +%Y-%m-%d
+}
+
+# Compute day number (1-based) given a start date
+compute_day() {
+    local start_date="$1"
+    local now
+    now=$(date +%s)
+    local start
+    if [[ "$(uname)" == "Darwin" ]]; then
+        start=$(date -j -f "%Y-%m-%d" "${start_date}" +%s 2>/dev/null)
+    else
+        start=$(date -d "${start_date}" +%s 2>/dev/null)
+    fi
+    local diff=$(( (now - start) / 86400 ))
+    echo $(( diff + 1 ))
+}
+
+# List all available novenas
+list_novenas() {
+    echo "Available Novenas:"
+    echo "─────────────────────────────────────────────"
+    for f in "${LIB_DIR}"/*.json; do
+        local name slug feast source
+        name=$(jq -r '.name' "$f")
+        slug=$(jq -r '.slug' "$f")
+        feast=$(jq -r '.feast' "$f")
+        source=$(jq -r '.source // ""' "$f")
+        printf "  %-35s [%s]\n" "${name}" "${slug}"
+        printf "    Feast: %s\n" "${feast}"
+        if [[ -n "${source}" ]]; then
+            printf "    %s\n" "${source}"
+        fi
+        echo ""
+    done
+}
+
+# Find a novena JSON file by slug or partial name match
+find_novena() {
+    local query="$1"
+    local query_lower
+    query_lower=$(echo "${query}" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')
+
+    # Try exact slug match first
+    for f in "${LIB_DIR}"/*.json; do
+        local slug
+        slug=$(jq -r '.slug' "$f")
+        if [[ "${slug}" == "${query_lower}" ]]; then
+            echo "$f"
+            return 0
+        fi
+    done
+
+    # Try partial match on slug
+    for f in "${LIB_DIR}"/*.json; do
+        local slug
+        slug=$(jq -r '.slug' "$f")
+        if [[ "${slug}" == *"${query_lower}"* ]]; then
+            echo "$f"
+            return 0
+        fi
+    done
+
+    # Try partial match on name (case-insensitive)
+    for f in "${LIB_DIR}"/*.json; do
+        local name name_lower
+        name=$(jq -r '.name' "$f")
+        name_lower=$(echo "${name}" | tr '[:upper:]' '[:lower:]')
+        if [[ "${name_lower}" == *"$(echo "${query}" | tr '[:upper:]' '[:lower:]')"* ]]; then
+            echo "$f"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# Start a novena
+start_novena() {
+    local query="$1"
+    local start_date="${2:-$(today)}"
+
+    local novena_file
+    if ! novena_file=$(find_novena "${query}"); then
+        echo "Error: Novena '${query}' not found."
+        echo "Run 'novena --list' to see available novenas."
+        exit 1
+    fi
+
+    local slug name
+    slug=$(jq -r '.slug' "${novena_file}")
+    name=$(jq -r '.name' "${novena_file}")
+
+    # Check if already active
+    local already
+    already=$(jq -r --arg s "${slug}" '.active[] | select(.slug == $s) | .slug' "${STATE_FILE}" 2>/dev/null || true)
+    if [[ -n "${already}" ]]; then
+        echo "The novena to ${name} is already active."
+        echo "Use 'novena --finish ${slug}' to complete it first."
+        exit 1
+    fi
+
+    # Add to active
+    local tmp
+    tmp=$(mktemp)
+    jq --arg s "${slug}" --arg n "${name}" --arg d "${start_date}" \
+        '.active += [{"slug": $s, "name": $n, "start_date": $d}]' \
+        "${STATE_FILE}" > "${tmp}" && mv "${tmp}" "${STATE_FILE}"
+
+    echo "Started: ${name}"
+    echo "  Start date: ${start_date}"
+    echo "  Day 1 of 9"
+    echo ""
+    echo "Run 'novena' to see today's prayers."
+}
+
+# Show status of active novenas
+show_status() {
+    local count
+    count=$(jq '.active | length' "${STATE_FILE}")
+
+    if [[ "${count}" -eq 0 ]]; then
+        echo "No active novenas."
+        echo "Run 'novena --list' to see available novenas."
+        echo "Run 'novena --start <name>' to begin one."
+        return
+    fi
+
+    echo "Active Novenas:"
+    echo "─────────────────────────────────────────────"
+
+    jq -r '.active[] | "\(.slug)|\(.name)|\(.start_date)"' "${STATE_FILE}" | while IFS='|' read -r slug name start_date; do
+        local day
+        day=$(compute_day "${start_date}")
+        if [[ ${day} -gt 9 ]]; then
+            printf "  %-35s Day 9 of 9 (COMPLETE — run 'novena --finish %s')\n" "${name}" "${slug}"
+        else
+            printf "  %-35s Day %d of 9\n" "${name}" "${day}"
+        fi
+        printf "    Started: %s\n\n" "${start_date}"
+    done
+}
+
+# Show prayers for a specific day of a specific novena
+show_day() {
+    local query="$1"
+    local day="$2"
+
+    local novena_file
+    if ! novena_file=$(find_novena "${query}"); then
+        echo "Error: Novena '${query}' not found."
+        exit 1
+    fi
+
+    local name
+    name=$(jq -r '.name' "${novena_file}")
+
+    if [[ ${day} -lt 1 || ${day} -gt 9 ]]; then
+        echo "Error: Day must be between 1 and 9."
+        exit 1
+    fi
+
+    echo "════════════════════════════════════════════════"
+    echo "  Novena to the ${name}"
+    echo "════════════════════════════════════════════════"
+    echo ""
+
+    local title prayer
+    title=$(jq -r --argjson d "${day}" '.days[] | select(.day == $d) | .title' "${novena_file}")
+    prayer=$(jq -r --argjson d "${day}" '.days[] | select(.day == $d) | .prayer' "${novena_file}")
+
+    echo "${title}"
+    echo "────────────────────────────────────────────────"
+    echo ""
+    echo "${prayer}"
+    echo ""
+}
+
+# Finish/complete a novena
+finish_novena() {
+    local query="$1"
+
+    local novena_file
+    if ! novena_file=$(find_novena "${query}"); then
+        echo "Error: Novena '${query}' not found."
+        exit 1
+    fi
+
+    local slug name
+    slug=$(jq -r '.slug' "${novena_file}")
+    name=$(jq -r '.name' "${novena_file}")
+
+    # Check if active
+    local active
+    active=$(jq -r --arg s "${slug}" '.active[] | select(.slug == $s) | .slug' "${STATE_FILE}" 2>/dev/null || true)
+    if [[ -z "${active}" ]]; then
+        echo "The novena to ${name} is not currently active."
+        exit 1
+    fi
+
+    # Move from active to completed
+    local tmp completed_date
+    tmp=$(mktemp)
+    completed_date=$(today)
+    jq --arg s "${slug}" --arg d "${completed_date}" \
+        '(.active[] | select(.slug == $s)) as $n |
+         .completed += [($n + {"completed_date": $d})] |
+         .active |= map(select(.slug != $s))' \
+        "${STATE_FILE}" > "${tmp}" && mv "${tmp}" "${STATE_FILE}"
+
+    echo "Completed: ${name}"
+    echo "  +JMJ+"
+    echo "  May the prayers of this novena bear fruit by God's grace."
+}
+
+# Show today's prayers for all active novenas
+show_today() {
+    local count
+    count=$(jq '.active | length' "${STATE_FILE}")
+
+    if [[ "${count}" -eq 0 ]]; then
+        echo "No active novenas."
+        echo "Run 'novena --list' to see available novenas."
+        echo "Run 'novena --start <name>' to begin one."
+        return
+    fi
+
+    local shown=0
+
+    jq -r '.active[] | "\(.slug)|\(.name)|\(.start_date)"' "${STATE_FILE}" | while IFS='|' read -r slug name start_date; do
+        local day
+        day=$(compute_day "${start_date}")
+
+        if [[ ${day} -gt 9 ]]; then
+            echo "════════════════════════════════════════════════"
+            echo "  Novena to the ${name}"
+            echo "════════════════════════════════════════════════"
+            echo ""
+            echo "  This novena is complete (started ${start_date})."
+            echo "  Run 'novena --finish ${slug}' to mark it finished."
+            echo ""
+        elif [[ ${day} -lt 1 ]]; then
+            echo "════════════════════════════════════════════════"
+            echo "  Novena to the ${name}"
+            echo "════════════════════════════════════════════════"
+            echo ""
+            echo "  This novena has not yet begun (starts ${start_date})."
+            echo ""
+        else
+            local novena_file
+            novena_file=$(find_novena "${slug}")
+            show_day "${slug}" "${day}"
+        fi
+    done
+}
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+usage() {
+    cat <<'EOF'
+novena — Novena Tracker
+
+Usage:
+  novena                              Show today's prayers for all active novenas
+  novena --list                       List all available novenas
+  novena --start <name>               Begin a novena (today)
+  novena --start <name> --date YYYY-MM-DD   Begin a novena on a specific date
+  novena --status                     Show active novenas and current day
+  novena --show <name> --day <n>      Show prayers for day N of a novena
+  novena --finish <name>              Mark a novena complete
+  novena --help                       Show this help
+
+Examples:
+  novena --start sacred-heart
+  novena --start "st joseph" --date 2026-03-10
+  novena --show divine-mercy --day 3
+  novena --finish sacred-heart
+EOF
+}
+
+init_state
+
+if [[ $# -eq 0 ]]; then
+    show_today
+    exit 0
+fi
+
+case "$1" in
+    --list|-l)
+        list_novenas
+        ;;
+    --start|-s)
+        if [[ $# -lt 2 ]]; then
+            echo "Error: --start requires a novena name."
+            echo "Run 'novena --list' to see available novenas."
+            exit 1
+        fi
+        start_date=""
+        if [[ $# -ge 4 && "$3" == "--date" ]]; then
+            start_date="$4"
+        fi
+        if [[ -n "${start_date}" ]]; then
+            start_novena "$2" "${start_date}"
+        else
+            start_novena "$2"
+        fi
+        ;;
+    --status)
+        show_status
+        ;;
+    --show)
+        if [[ $# -lt 2 ]]; then
+            echo "Error: --show requires a novena name."
+            exit 1
+        fi
+        day=""
+        if [[ $# -ge 4 && "$3" == "--day" ]]; then
+            day="$4"
+        else
+            echo "Error: --show requires --day <n>."
+            exit 1
+        fi
+        show_day "$2" "${day}"
+        ;;
+    --finish|-f)
+        if [[ $# -lt 2 ]]; then
+            echo "Error: --finish requires a novena name."
+            exit 1
+        fi
+        finish_novena "$2"
+        ;;
+    --help|-h)
+        usage
+        ;;
+    *)
+        echo "Unknown option: $1"
+        usage
+        exit 1
+        ;;
+esac
